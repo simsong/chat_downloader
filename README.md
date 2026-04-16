@@ -1,22 +1,8 @@
 # Chat Downloader
 
-This project extracts article-like references from a Gemini chat export and writes them to a Pydantic-backed `.jsonl` file. A second command reads that file, tries to download each record as a PDF, and falls back to rendering the landing page to PDF with Playwright when a direct PDF is not available.
-
-## Reliability First
-
-The implementation is intentionally conservative:
-
-- it prefers keeping partial metadata over inventing confident-but-wrong fields
-- it updates the `.jsonl` during download runs so interrupted sessions keep progress
-- it saves sidecar metadata for downloaded or rendered files
-- it skips records it cannot safely resolve instead of guessing aggressively
-
-## Project Layout
-
-- [`chat.json`](/Users/simsong/gits/chat_downloader/chat.json): Gemini export input
-- [`output/articles.jsonl`](/Users/simsong/gits/chat_downloader/output/articles.jsonl): extracted records
-- [`downloads/`](/Users/simsong/gits/chat_downloader/downloads): saved PDFs
-- [`logs/`](/Users/simsong/gits/chat_downloader/logs): extractor/downloader logs
+This project ingests a `chat.json` literature-search export, extracts references,
+downloads or renders candidate PDFs, analyzes the PDFs with Gemini, stores state
+in SQLite, and regenerates HTML/XLSX reports on every run.
 
 ## Setup
 
@@ -26,46 +12,61 @@ Install dependencies:
 uv sync
 ```
 
-Install the Chromium browser Playwright uses for HTML-to-PDF fallback:
+Install the Chromium browser used for browser-assisted fetches and HTML-to-PDF
+rendering:
 
 ```bash
 uv run python -m playwright install chromium
 ```
 
-## Extract References
+Set the required Gemini API key:
 
 ```bash
-uv run python -m chat_downloader.extract chat.json --output output/articles.jsonl
+export GEMINI_API_KEY=...
 ```
 
-This reads the Gemini export, extracts article-like references, suppresses duplicates, and writes one JSON object per line.
-
-## Download PDFs
+If Google Custom Search credentials are available, the pipeline uses them for
+search-backed references:
 
 ```bash
-uv run python -m chat_downloader.download output/articles.jsonl --downloads-dir downloads
+export GCP_CUSTOM_SEARCH_KEY=...
+export GCP_SEARCH_ENGINE_ID=...
 ```
 
-Behavior:
+## Run
 
-1. try a direct PDF download
-2. inspect the landing page for likely PDF links
-3. render the landing page to PDF with Playwright if needed
-4. update the input `.jsonl` with status, notes, saved path, and resolved URL
+Run the full rerunnable pipeline with:
 
-## File Naming
-
-Files are named using:
-
-```text
-YEAR_Author_Title.pdf
+```bash
+uv run main
 ```
 
-Missing components are omitted rather than replaced with placeholders.
+Useful options:
+
+```bash
+uv run main --workers 8 --timeout 45 --always-use-ai --debug
+```
+
+Each run performs these phases:
+
+1. read `chat.json` and refresh extracted reference tables
+2. scan `downloads/` for manually added PDFs and ingest any new files
+3. process unresolved references and attempt downloads
+4. analyze stored PDFs and update metadata, relevance, and Gemini usage
+5. regenerate `downloads/README_manual_fetches.html`
+6. regenerate `report/report.html` and `report/report.xlsx`
+
+## Project Layout
+
+- `chat.json`: input export
+- `downloads/`: canonical downloaded PDFs, stored as `SHA256.pdf`
+- `report/`: generated report artifacts and human-friendly cloned filenames
+- `data/chat_downloader.sqlite3`: pipeline state
+- `logs/main.log`: run log
 
 ## Notes
 
-- Records without a usable URL are preserved in the `.jsonl` and marked during download as skipped.
-- Some Gemini references are only partial citations, so extraction is best-effort.
-- The downloader does not attempt to bypass authentication or paywalls.
-
+- The pipeline is designed to be rerunnable and idempotent.
+- Downloaded PDFs are deduplicated by SHA-256.
+- Gemini-backed analysis is required for the current main pipeline.
+- The project does not attempt to bypass paywalls or authentication barriers.

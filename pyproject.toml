@@ -3,18 +3,50 @@ name = "chat-downloader"
 version = "0.1.0"
 description = "Extract references from Gemini chat exports and download them as PDFs."
 readme = "README.md"
-requires-python = ">=3.12,<3.15"
+requires-python = ">=3.13,<3.15"
 dependencies = [
   "beautifulsoup4>=4.13.4",
+  "google-genai>=1.35.0",
   "httpx>=0.28.1",
+  "openpyxl>=3.1.5",
   "playwright>=1.53.0",
+  "pypdf>=5.9.0",
   "pydantic>=2.11.4",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.4.2",
+  "pytest-cov>=7.0.0",
 ]
 
 [build-system]
 requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
+[project.scripts]
+main = "chat_downloader.main:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/chat_downloader"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = [
+  "--strict-markers",
+  "--cov=chat_downloader",
+  "--cov-report=term-missing",
+  "--cov-report=xml",
+]
+markers = [
+  "slow: slower workflow tests that exercise fetch fallbacks or local HTTP servers",
+  "gemini_live: opt-in live Gemini integration tests",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["chat_downloader"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false

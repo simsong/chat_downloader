@@ -1,15 +1,15 @@
-from __future__ import annotations
-
 import hashlib
 import json
 import logging
 import re
 import tempfile
+import threading
 import unicodedata
 from pathlib import Path
 from typing import Iterable, Sequence
 from urllib.parse import quote_plus, urlparse
 
+from .constants import MAX_INFERRED_YEAR, MIN_INFERRED_YEAR
 from .models import ArticleRecord
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -104,6 +104,10 @@ TITLE_STOPWORDS = {
     "with",
 }
 
+_THREAD_LABELS: dict[int, int] = {}
+_THREAD_LABELS_LOCK = threading.Lock()
+_NEXT_THREAD_LABEL = 0
+
 
 def configure_logging(log_path: Path | None, verbose: bool = False) -> None:
     handlers: list[logging.Handler] = [logging.StreamHandler()]
@@ -116,6 +120,20 @@ def configure_logging(log_path: Path | None, verbose: bool = False) -> None:
         handlers=handlers,
         force=True,
     )
+    logging.getLogger("pypdf._reader").setLevel(logging.ERROR)
+    logging.getLogger("google_genai.models").setLevel(logging.WARNING)
+
+
+def current_thread_label() -> str:
+    global _NEXT_THREAD_LABEL
+    thread_ident = threading.get_ident()
+    with _THREAD_LABELS_LOCK:
+        label = _THREAD_LABELS.get(thread_ident)
+        if label is None:
+            label = _NEXT_THREAD_LABEL
+            _THREAD_LABELS[thread_ident] = label
+            _NEXT_THREAD_LABEL += 1
+    return str(label)
 
 
 def normalize_whitespace(text: str) -> str:
@@ -229,7 +247,7 @@ def compute_record_hash(parts: Sequence[str]) -> str:
 def infer_year(text: str) -> int | None:
     years = [int(match.group(0)) for match in YEAR_RE.finditer(text)]
     for year in years:
-        if 1900 <= year <= 2100:
+        if MIN_INFERRED_YEAR <= year <= MAX_INFERRED_YEAR:
             return year
     return None
 

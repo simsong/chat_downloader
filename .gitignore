@@ -1,7 +1,16 @@
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+.coverage
+coverage.xml
 downloads/
 logs/
 output/
+bak/
+data/
+debug/
+report/
 
+.envrc
+.DS_Store

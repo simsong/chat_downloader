@@ -1,10 +1,9 @@
-from __future__ import annotations
-
 import argparse
 import json
 import logging
 from pathlib import Path
 
+from .constants import DEFAULT_EXTRACTED_JSONL_PATH, DEFAULT_EXTRACT_LOG_FILE
 from .models import ArticleRecord
 from .utils import (
     build_search_query,
@@ -38,13 +37,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("output/articles.jsonl"),
+        default=DEFAULT_EXTRACTED_JSONL_PATH,
         help="Path to the extracted JSONL file.",
     )
     parser.add_argument(
         "--log-file",
         type=Path,
-        default=Path("logs/extract.log"),
+        default=DEFAULT_EXTRACT_LOG_FILE,
         help="Optional log file path.",
     )
     parser.add_argument(
@@ -199,15 +198,33 @@ def deduplicate_records(records: list[ArticleRecord]) -> list[ArticleRecord]:
     return list(deduped.values())
 
 
+def extract_records_from_payload(payload: dict, *, strict_url: bool = False) -> list[ArticleRecord]:
+    messages = payload.get("messages", [])
+    extracted: list[ArticleRecord] = []
+    for message_index, message in enumerate(messages):
+        if message.get("role") != "Response":
+            continue
+        say = message.get("say", "")
+        message_records = extract_message_records(say, message_index, strict_url=strict_url)
+        LOGGER.debug("Message %s yielded %s candidate records", message_index, len(message_records))
+        extracted.extend(message_records)
+    deduped = deduplicate_records(extracted)
+    deduped.sort(key=lambda record: (record.year or 9999, record.title or "", record.source_url or ""))
+    return deduped
+
+
+def extract_records_from_path(path: Path, *, strict_url: bool = False) -> list[ArticleRecord]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    return extract_records_from_payload(payload, strict_url=strict_url)
+
+
 def main() -> int:
     args = parse_args()
     configure_logging(args.log_file, verbose=args.verbose)
     LOGGER.info("Loading Gemini export from %s", args.input_json)
     payload = json.loads(args.input_json.read_text(encoding="utf-8"))
-    messages = payload.get("messages", [])
-
     extracted: list[ArticleRecord] = []
-    for message_index, message in enumerate(messages):
+    for message_index, message in enumerate(payload.get("messages", [])):
         if message.get("role") != "Response":
             continue
         say = message.get("say", "")
