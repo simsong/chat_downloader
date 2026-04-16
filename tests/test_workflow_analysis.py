@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from chat_downloader import main as main_module
@@ -73,6 +74,39 @@ def test_pdf_metadata_preferred_over_ai_when_useful(monkeypatch, workspace: Path
     assert ai_row is not None
     assert ai_row["title_ai"] is None
     db.close()
+
+
+def test_pdf_creation_date_year_beats_ai_year() -> None:
+    pdf_metadata = pdf_tools.PDFMetadata(
+        title_pdf="Military and Security Dimensions of Quantum Technologies",
+        authors_pdf=["SIPRI"],
+        year_pdf=2025,
+        creation_date_pdf="D:20250702090000Z",
+        modification_date_pdf="D:20250702090000Z",
+        document_type_pdf="journal article",
+        metadata_raw={
+            "/CreationDate": "D:20250702090000Z",
+            "/ModDate": "D:20250702090000Z",
+        },
+        metadata_quality="partial",
+        extracted_first_pages_text="",
+    )
+    ai_result = pdf_tools.DocumentAIResult(
+        title="Military and Security Dimensions of Quantum Technologies",
+        authors=["Krelina"],
+        year=1966,
+        document_type="journal article",
+        confidence=0.8,
+    )
+
+    final_metadata = pdf_tools.choose_final_metadata(
+        pdf_metadata=pdf_metadata,
+        ai_result=ai_result,
+        author_result=None,
+        always_use_ai=True,
+    )
+
+    assert final_metadata.year == 2025
 
 
 class _FakeUsage:
@@ -163,6 +197,59 @@ def test_gemini_upload_reuse(monkeypatch, workspace: Path) -> None:
     assert first_result is not None and second_result is not None
     assert fake_client.files.upload_count == 1
     assert second_cache["gemini_file_name"] == cache["gemini_file_name"]
+
+
+class _FlakyFakeFiles:
+    def __init__(self) -> None:
+        self.upload_count = 0
+        self.remote_file = _FakeRemoteFile("files/1", "gs://upload-1.pdf")
+
+    def get(self, *, name: str):
+        return self.remote_file
+
+    def upload(self, *, file: str):
+        _ = file
+        self.upload_count += 1
+        if self.upload_count == 1:
+            raise httpx.ReadError("[SSL: SSLV3_ALERT_BAD_RECORD_MAC] ssl/tls alert bad record mac")
+        self.remote_file = _FakeRemoteFile(f"files/{self.upload_count}", f"gs://upload-{self.upload_count}.pdf")
+        return self.remote_file
+
+
+class _FlakyFakeClient:
+    def __init__(self) -> None:
+        self.files = _FlakyFakeFiles()
+        self.models = _FakeModels()
+
+
+def test_gemini_upload_retries_transient_read_error(monkeypatch, workspace: Path) -> None:
+    pdf_path = workspace / "retry.pdf"
+    write_text_pdf(
+        pdf_path,
+        pages=[["Retry relevant PDF", "A CRQC could decrypt archived VPN traffic."]],
+        title="Retry relevant PDF",
+        author="Alice Example",
+    )
+    fake_client = _FlakyFakeClient()
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(pdf_tools, "_build_client", lambda: fake_client)
+
+    pdf_metadata = pdf_tools.extract_pdf_metadata(pdf_path)
+    result, usage, call_logs, cache = pdf_tools.analyze_pdf_relevance_with_model(
+        pdf_path=pdf_path,
+        pdf_metadata=pdf_metadata,
+        search_context={"references": [], "sha256": "f" * 64},
+        cached_file_name=None,
+        cached_file_uri=None,
+        model="fake-model",
+    )
+
+    assert result is not None
+    assert usage is not None
+    assert cache is not None
+    assert fake_client.files.upload_count == 2
+    upload_logs = [entry for entry in call_logs if entry["call_type"] == "relevance_file_upload"]
+    assert [entry["status"] for entry in upload_logs] == ["failed", "success"]
 
 
 @pytest.mark.slow

@@ -2,6 +2,7 @@ from pathlib import Path
 
 from chat_downloader import main as main_module
 from chat_downloader.db import Database
+from chat_downloader.models import DocumentRelevanceResult, RelevantThing
 from chat_downloader.reporting import generate_manual_fetch_html
 
 from .conftest import (
@@ -87,6 +88,57 @@ def test_relevance_filtered_report_omits_irrelevant_pdf(monkeypatch, workspace: 
     report_html = (workspace / "report" / "report.html").read_text(encoding="utf-8")
     assert "Relevant quantum report" in report_html
     assert "Irrelevant modernization report" not in report_html
+    assert "<th>Responsive</th>" not in report_html
+    assert "<th>Relevance</th>" not in report_html
+    assert "<th>Type</th>" not in report_html
+    assert "<th>Relevant Things</th>" not in report_html
+
+
+def test_report_embeds_type_in_title_and_sorts_relevant_things(monkeypatch, workspace: Path) -> None:
+    write_chat_fixture(
+        workspace / "chat.json",
+        "Quantum Strategy Office (2026). Relevant quantum report for infrastructure migration.",
+    )
+    write_text_pdf(
+        workspace / "downloads" / "Relevant quantum report for infrastructure migration.pdf",
+        pages=[["Relevant quantum report", "A CRQC could break RSA signatures."]],
+    )
+
+    def relevance_factory():
+        return (
+            DocumentRelevanceResult(
+                relevance_score=8,
+                responsive=True,
+                relevant_things=[
+                    RelevantThing(summary="Third page item", page_number=3),
+                    RelevantThing(summary="First page item", page_number=1),
+                    RelevantThing(summary="No page item", page_number=None),
+                ],
+                reasoning_notes="Synthetic relevance analysis.",
+            ),
+            {"prompt_tokens": 12, "candidate_tokens": 6, "total_tokens": 18},
+            [],
+            {"gemini_file_name": "files/test-upload", "gemini_file_uri": "gs://test-upload.pdf"},
+        )
+
+    install_fake_gemini(
+        monkeypatch,
+        ai_factory=fake_ai_result,
+        author_factory=fake_author_result,
+        relevance_factory=relevance_factory,
+    )
+
+    run_main(monkeypatch, workspace, "--always-use-ai")
+
+    report_html = (workspace / "report" / "report.html").read_text(encoding="utf-8")
+    assert "AI Extracted Quantum Report (report)" in report_html
+    assert '<tbody class="document-group"' in report_html
+    assert 'colspan="4"' in report_html
+    assert "#page=1" in report_html
+    assert "#page=3" in report_html
+    assert "Relevant things" in report_html
+    assert report_html.index("First page item") < report_html.index("Third page item")
+    assert report_html.index("Third page item") < report_html.index("No page item")
 
 
 def test_manual_fetch_queue_contains_unresolved_failures(workspace: Path) -> None:
@@ -116,4 +168,46 @@ def test_manual_fetch_queue_contains_unresolved_failures(workspace: Path) -> Non
     manual_html = (workspace / "downloads" / "README_manual_fetches.html").read_text(encoding="utf-8")
     assert "https://example.test/failure.pdf" in manual_html
     assert "pdf_download_failed" in manual_html or "Blocked by test fixture." in manual_html
+    db.close()
+
+
+def test_manual_fetch_queue_dedupes_duplicate_urls(workspace: Path) -> None:
+    db = Database(workspace / "data.sqlite3")
+    db.init_schema()
+    now = main_module.utc_now_iso()
+    chat_text = "Grace Hopper (2026). What CRQCs could do to public key cryptography."
+    write_chat_fixture(workspace / "chat.json", chat_text)
+    main_module.ingest_chat_export(db, workspace / "chat.json")
+    record_hash = db.connection().execute("SELECT record_hash FROM reference_records").fetchone()[0]
+
+    db.insert_download_attempt(
+        record_hash=record_hash,
+        attempted_url="https://example.test/duplicate.pdf",
+        stage="direct_pdf",
+        status="failed",
+        failure_type="pdf_download_failed",
+        http_status=403,
+        content_type="text/html",
+        notes="First failure.",
+        debug_payload=None,
+        now_iso=now,
+    )
+    db.insert_download_attempt(
+        record_hash=record_hash,
+        attempted_url="https://example.test/duplicate.pdf",
+        stage="direct_pdf",
+        status="failed",
+        failure_type="pdf_download_failed",
+        http_status=403,
+        content_type="text/html",
+        notes="Second failure.",
+        debug_payload=None,
+        now_iso=now,
+    )
+    db.mark_reference_failure(record_hash, "pdf_download_failed", now)
+
+    generate_manual_fetch_html(db, workspace / "downloads" / "README_manual_fetches.html")
+
+    manual_html = (workspace / "downloads" / "README_manual_fetches.html").read_text(encoding="utf-8")
+    assert manual_html.count("https://example.test/duplicate.pdf") == 1
     db.close()

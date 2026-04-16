@@ -66,6 +66,8 @@ class PDFMetadata(BaseModel):
     title_pdf: str | None = None
     authors_pdf: list[str] = Field(default_factory=list)
     year_pdf: int | None = None
+    creation_date_pdf: str | None = None
+    modification_date_pdf: str | None = None
     document_type_pdf: str | None = None
     subject_pdf: str | None = None
     creator_pdf: str | None = None

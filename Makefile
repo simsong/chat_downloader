@@ -10,6 +10,11 @@ check-all:
 	uv run python -m compileall src main.py
 	uv run pytest
 
+pub:
+	zip -r pqr.zip report/
+	scp pqr.zip simson.net:simson.net/pqr.zip
+	scp -r report/ simson.net:simson.net/pqr/
+
 clean:
 	@set -e; \
 	timestamp="$$(date +%Y-%m-%dT%H%M%S)"; \

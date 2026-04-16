@@ -4,9 +4,11 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
+from .constants import REPORT_RELEVANT_THINGS_COLSPAN, REPORT_TEMPLATE_NAME
 from .db import Database
 from .utils import ensure_parent, sanitize_filename_component
 
@@ -55,6 +57,17 @@ def _parse_json_object(value: Any) -> dict[str, Any]:
     return {}
 
 
+def _sorted_relevant_things(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        items,
+        key=lambda item: (
+            item.get("page_number") is None,
+            item.get("page_number") if isinstance(item.get("page_number"), int) else 10**9,
+            str(item.get("summary", "")).lower(),
+        ),
+    )
+
+
 def _document_filename(row: dict[str, Any]) -> str:
     parts: list[str] = []
     if row.get("year"):
@@ -77,8 +90,18 @@ def _copy_for_report(source: Path, target: Path) -> None:
     shutil.copy2(source, target)
 
 
+def _report_template_environment() -> Environment:
+    return Environment(
+        loader=FileSystemLoader(Path(__file__).parent / "template"),
+        autoescape=select_autoescape(["html", "xml"]),
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+
+
 def generate_manual_fetch_html(db: Database, output_path: Path) -> None:
     rows = [dict(row) for row in db.manual_fetch_rows()]
+    seen_urls: set[str] = set()
     lines = [
         "<!doctype html>",
         "<html><head><meta charset='utf-8'><title>Manual Fetch Queue</title></head><body>",
@@ -88,6 +111,10 @@ def generate_manual_fetch_html(db: Database, output_path: Path) -> None:
     ]
     for row in rows:
         target = row.get("attempted_url") or ""
+        if target:
+            if target in seen_urls:
+                continue
+            seen_urls.add(target)
         title = row.get("title") or row.get("search_query") or row.get("record_hash")
         note = row.get("notes") or row.get("failure_type") or row.get("last_failure_type") or "unresolved"
         if target:
@@ -115,10 +142,12 @@ def generate_report(db: Database, report_dir: Path) -> None:
     for row in rows:
         relevance = _parse_json_object(row.get("relevance_json"))
         relevant_things = relevance.get("relevant_things")
+        if relevance.get("responsive") is not True:
+            continue
         if not isinstance(relevant_things, list) or not relevant_things:
             continue
         row["relevance"] = relevance
-        row["relevant_things"] = relevant_things
+        row["relevant_things"] = _sorted_relevant_things(relevant_things)
         filtered_rows.append(row)
     rows = filtered_rows
     used_names: set[str] = set()
@@ -142,123 +171,58 @@ def generate_report(db: Database, report_dir: Path) -> None:
         if isinstance(median_duration_ms, (int, float))
         else "n/a median query time"
     )
-    references = [dict(row) for row in db.reference_to_document_rows() if row["sha256"] in linked_files]
-    html_lines = [
-        "<!doctype html>",
-        "<html><head><meta charset='utf-8'><title>Document Report</title>",
-        "<style>",
-        "body { font-family: sans-serif; margin: 1.5rem; }",
-        "table { border-collapse: collapse; width: 100%; }",
-        "th, td { border: 1px solid #ccc; padding: 0.4rem; text-align: left; vertical-align: top; }",
-        "th { cursor: pointer; background: #f5f5f5; }",
-        "th.sort-asc::after { content: ' ▲'; }",
-        "th.sort-desc::after { content: ' ▼'; }",
-        "#table-filter { width: 24rem; max-width: 100%; padding: 0.4rem; margin: 0.75rem 0 1rem; }",
-        "code { font-size: 0.9em; }",
-        "</style>",
-        "</head><body>",
-        "<h1>Document Report</h1>",
-        "<p>"
-        f"Gemini queries: {usage['call_count']} | "
-        f"Prompt tokens: {usage['prompt_tokens']} | "
-        f"Candidate tokens: {usage['candidate_tokens']} | "
-        f"Total tokens: {usage['total_tokens']} | "
-        f"{median_duration_display} | "
-        f"Estimated cost: ${usage['total_cost_usd']:.4f}"
-        "</p>",
-        f"<h2>Documents ({len(rows)} responsive PDFs)</h2>",
-        "<label for='table-filter'>Filter rows:</label>",
-        "<input id='table-filter' type='search' placeholder='Type to filter the document table'>",
-        "<table id='documents-table' border='1' cellspacing='0' cellpadding='6'>",
-        "<thead><tr>"
-        "<th>Title</th><th>Author</th><th>Year</th><th>Pages</th><th>Type</th><th>Relevance</th><th>Responsive</th><th>Relevant Things</th><th>Confidence</th><th>Reasoning</th>"
-        "</tr></thead><tbody>",
-    ]
+    display_rows: list[dict[str, Any]] = []
     for row in rows:
         link = linked_files.get(row["sha256"])
-        title = html.escape(row.get("title") or row.get("title_pdf") or row.get("title_ai") or "Untitled document")
-        if link:
-            title = f"<a href='{html.escape(link)}'>{title}</a>"
-        relevant_things_html = "<br>".join(
-            html.escape(
-                f"p. {item.get('page_number')}: {item.get('summary')}"
-                if item.get("page_number")
-                else str(item.get("summary", ""))
+        title_text = row.get("title") or row.get("title_pdf") or row.get("title_ai") or "Untitled document"
+        document_type = row.get("document_type")
+        if document_type:
+            title_text = f"{title_text} ({document_type})"
+        relevant_items: list[dict[str, Any]] = []
+        for item in row.get("relevant_things", []):
+            summary = str(item.get("summary", "")).strip()
+            if not summary:
+                continue
+            page_number = item.get("page_number")
+            relevant_items.append(
+                {
+                    "summary": summary,
+                    "page_number": page_number if isinstance(page_number, int) else None,
+                    "page_href": f"{link}#page={page_number}" if isinstance(page_number, int) and link else None,
+                }
             )
-            for item in row.get("relevant_things", [])
-            if item.get("summary")
+        display_rows.append(
+            {
+                "sha256": row["sha256"],
+                "title_text": title_text,
+                "title_href": link,
+                "author_display": _safe_display(row.get("author_display") or _parse_json_list(row.get("authors_json"))),
+                "year": _safe_display(row.get("year")),
+                "page_count": _safe_display(row.get("page_count")),
+                "reasoning_notes": _safe_display(row.get("relevance", {}).get("reasoning_notes") or row.get("reasoning_notes")),
+                "relevant_things": relevant_items,
+            }
         )
-        relevance = row.get("relevance", {})
-        html_lines.append(
-            "<tr>"
-            f"<td>{title}</td>"
-            f"<td>{html.escape(_safe_display(row.get('author_display') or _parse_json_list(row.get('authors_json'))))}</td>"
-            f"<td>{html.escape(_safe_display(row.get('year')))}</td>"
-            f"<td>{html.escape(_safe_display(row.get('page_count')))}</td>"
-            f"<td>{html.escape(_safe_display(row.get('document_type')))}</td>"
-            f"<td>{html.escape(_safe_display(relevance.get('relevance_score')))}</td>"
-            f"<td>{html.escape(_safe_display(relevance.get('responsive')))}</td>"
-            f"<td>{relevant_things_html}</td>"
-            f"<td>{html.escape(_safe_display(row.get('confidence')))}</td>"
-            f"<td>{html.escape(_safe_display(relevance.get('reasoning_notes') or row.get('reasoning_notes')))}</td>"
-            "</tr>"
-        )
-    html_lines.extend(
-        [
-            "</tbody></table>",
-            "<script>",
-            "(() => {",
-            "  const table = document.getElementById('documents-table');",
-            "  const tbody = table.querySelector('tbody');",
-            "  const headers = Array.from(table.querySelectorAll('th'));",
-            "  const filter = document.getElementById('table-filter');",
-            "  let sortState = { index: -1, dir: 1 };",
-            "  function textValue(row, index) { return row.children[index]?.innerText.trim() || ''; }",
-            "  function normalize(value) { const n = Number(value); return Number.isFinite(n) && value !== '' ? n : value.toLowerCase(); }",
-            "  headers.forEach((header, index) => {",
-            "    header.addEventListener('click', () => {",
-            "      const rows = Array.from(tbody.querySelectorAll('tr'));",
-            "      const dir = sortState.index === index ? -sortState.dir : 1;",
-            "      sortState = { index, dir };",
-            "      headers.forEach(h => h.classList.remove('sort-asc', 'sort-desc'));",
-            "      header.classList.add(dir === 1 ? 'sort-asc' : 'sort-desc');",
-            "      rows.sort((a, b) => {",
-            "        const av = normalize(textValue(a, index));",
-            "        const bv = normalize(textValue(b, index));",
-            "        if (av < bv) return -1 * dir;",
-            "        if (av > bv) return 1 * dir;",
-            "        return 0;",
-            "      });",
-            "      rows.forEach(row => tbody.appendChild(row));",
-            "    });",
-            "  });",
-            "  filter.addEventListener('input', () => {",
-            "    const needle = filter.value.toLowerCase();",
-            "    Array.from(tbody.querySelectorAll('tr')).forEach((row) => {",
-            "      row.style.display = row.innerText.toLowerCase().includes(needle) ? '' : 'none';",
-            "    });",
-            "  });",
-            "})();",
-            "</script>",
-            "<h2>Reference Mapping</h2>",
-            "<ul>",
-        ]
+    references = [
+        {
+            "display_title": row.get("reference_title") or row.get("search_query") or row["record_hash"],
+            "document_title": row.get("title") or "Linked document",
+            "document_href": linked_files.get(row["sha256"]),
+            "discovered_via": row.get("discovered_via") or "",
+        }
+        for row in (dict(item) for item in db.reference_to_document_rows())
+        if linked_files.get(row["sha256"])
+    ]
+    template = _report_template_environment().get_template(REPORT_TEMPLATE_NAME)
+    rendered_html = template.render(
+        usage=usage,
+        median_duration_display=median_duration_display,
+        row_count=len(display_rows),
+        rows=display_rows,
+        references=references,
+        relevant_things_colspan=REPORT_RELEVANT_THINGS_COLSPAN,
     )
-    for row in references:
-        display_title = row.get("reference_title") or row.get("search_query") or row["record_hash"]
-        target = linked_files.get(row["sha256"])
-        if target:
-            document_link = f"<a href='{html.escape(target)}'>{html.escape(row.get('title') or 'Linked document')}</a>"
-        else:
-            document_link = html.escape(row.get("title") or "Linked document")
-        html_lines.append(
-            "<li>"
-            f"{html.escape(display_title)} -> {document_link} "
-            f"({html.escape(row.get('discovered_via') or '')})"
-            "</li>"
-        )
-    html_lines.extend(["</ul>", "</body></html>"])
-    (report_dir / "report.html").write_text("\n".join(html_lines) + "\n", encoding="utf-8")
+    (report_dir / "report.html").write_text(rendered_html.rstrip() + "\n", encoding="utf-8")
 
     workbook = Workbook()
     sheet = workbook.active
@@ -281,7 +245,6 @@ def generate_report(db: Database, report_dir: Path) -> None:
         "relevance_score",
         "responsive",
         "relevant_things",
-        "confidence",
         "reasoning_notes",
     ]
     sheet.append([_excel_safe(header) for header in headers])
@@ -315,7 +278,6 @@ def generate_report(db: Database, report_dir: Path) -> None:
                 _excel_safe(relevance.get("relevance_score")),
                 _excel_safe(relevance.get("responsive")),
                 _excel_safe(relevant_things_text),
-                _excel_safe(row.get("confidence")),
                 _excel_safe(relevance.get("reasoning_notes") or row.get("reasoning_notes")),
             ]
         )

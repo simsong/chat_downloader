@@ -20,13 +20,17 @@ import logging
 import os
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 from pydantic import BaseModel, Field
 
 from .constants import (
     DEFAULT_GEMINI_MODEL,
+    GEMINI_FILE_UPLOAD_MAX_RETRIES,
+    GEMINI_FILE_UPLOAD_RETRY_BACKOFF_SECONDS,
     GEMINI_MODEL_MAX_RETRIES,
     GEMINI_RETRY_BACKOFF_BASE_SECONDS,
     PDF_METADATA_MAX_PAGES,
@@ -227,6 +231,26 @@ def _metadata_quality(title: str | None, authors: list[str], raw: dict[str, str]
     return "junk"
 
 
+def _year_from_pdf_date(value: str | None) -> int | None:
+    cleaned = _clean_text(value)
+    if not cleaned:
+        return None
+    if cleaned.startswith("D:"):
+        cleaned = cleaned[2:]
+    match = re.match(r"(\d{4})(\d{2})?(\d{2})?", cleaned)
+    if match:
+        year = int(match.group(1))
+        if 1900 <= year <= 2100:
+            return year
+    try:
+        parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if 1900 <= parsed.year <= 2100:
+        return parsed.year
+    return None
+
+
 def extract_pdf_metadata(path: Path, max_pages: int = PDF_METADATA_MAX_PAGES) -> PDFMetadata:
     require_pdf_support()
     reader = PdfReader(str(path))
@@ -241,7 +265,9 @@ def extract_pdf_metadata(path: Path, max_pages: int = PDF_METADATA_MAX_PAGES) ->
     if _looks_generic_title(title):
         title = None
     authors = _split_author_text(raw.get("/Author") or raw.get("Author"))
-    year = infer_year("\n".join(raw.values()))
+    creation_date = _clean_text(raw.get("/CreationDate") or raw.get("CreationDate"))
+    modification_date = _clean_text(raw.get("/ModDate") or raw.get("ModDate"))
+    year = _year_from_pdf_date(creation_date) or _year_from_pdf_date(modification_date) or infer_year("\n".join(raw.values()))
 
     extracted_pages: list[str] = []
     page_count = len(reader.pages)
@@ -267,6 +293,8 @@ def extract_pdf_metadata(path: Path, max_pages: int = PDF_METADATA_MAX_PAGES) ->
         title_pdf=title,
         authors_pdf=authors,
         year_pdf=year,
+        creation_date_pdf=creation_date,
+        modification_date_pdf=modification_date,
         document_type_pdf=_infer_document_type(extracted_text, title),
         subject_pdf=_clean_text(raw.get("/Subject") or raw.get("Subject")),
         creator_pdf=_clean_text(raw.get("/Creator") or raw.get("Creator")),
@@ -315,6 +343,27 @@ def _log_model_unavailable_once(message: str) -> None:
 def _is_retryable_exception(exc: Exception) -> bool:
     message = str(exc).lower()
     return any(token in message for token in ("429", "rate limit", "resource exhausted", "temporarily unavailable"))
+
+
+def _is_retryable_file_exception(exc: Exception) -> bool:
+    if isinstance(exc, (httpx.ReadError, httpx.ConnectError, httpx.TimeoutException, OSError)):
+        return True
+    message = str(exc).lower()
+    return any(
+        token in message
+        for token in (
+            "bad record mac",
+            "ssl",
+            "tls",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "temporarily unavailable",
+            "503",
+            "502",
+            "500",
+        )
+    )
 
 
 def _as_search_context(payload: dict[str, Any]) -> _SearchContext:
@@ -479,7 +528,7 @@ def _reusable_uploaded_pdf(
     pdf_path: Path,
     cached_file_name: str | None,
     cached_file_uri: str | None,
-) -> tuple[Any, dict[str, str | None], list[dict[str, Any]]]:
+) -> tuple[Any | None, dict[str, str | None] | None, list[dict[str, Any]]]:
     thread_label = current_thread_label()
     call_logs: list[dict[str, Any]] = []
     if cached_file_name and errors is not None:
@@ -562,32 +611,90 @@ def _reusable_uploaded_pdf(
             )
 
     LOGGER.info("Uploading %s to Gemini for relevance analysis on thread=%s", pdf_path, thread_label)
-    started_at = time.perf_counter()
-    try:
-        remote_file = client.files.upload(file=str(pdf_path))
-        remote_file = _wait_for_uploaded_file(client, remote_file)
-    except Exception as exc:  # noqa: BLE001
+    last_exc: Exception | None = None
+    for attempt in range(1, GEMINI_FILE_UPLOAD_MAX_RETRIES + 1):
+        started_at = time.perf_counter()
+        try:
+            remote_file = client.files.upload(file=str(pdf_path))
+            remote_file = _wait_for_uploaded_file(client, remote_file)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            duration_ms = round((time.perf_counter() - started_at) * 1000, 1)
+            retryable = _is_retryable_file_exception(exc)
+            LOGGER.warning(
+                "Gemini relevance_file_upload failed on thread=%s attempt=%s/%s in %.1f ms for %s: %s",
+                thread_label,
+                attempt,
+                GEMINI_FILE_UPLOAD_MAX_RETRIES,
+                duration_ms,
+                pdf_path,
+                exc,
+            )
+            call_logs.append(
+                {
+                    "call_type": "relevance_file_upload",
+                    "model_name": "files-api",
+                    "attempt_number": attempt,
+                    "status": "failed",
+                    "error_text": str(exc),
+                    "prompt_json": {
+                        "pdf_path": str(pdf_path),
+                        "cached_file_name": cached_file_name,
+                        "cached_file_uri": cached_file_uri,
+                    },
+                    "response_json": {},
+                    "prompt_tokens": 0,
+                    "candidate_tokens": 0,
+                    "total_tokens": 0,
+                    "input_cost_usd": 0.0,
+                    "output_cost_usd": 0.0,
+                    "total_cost_usd": 0.0,
+                    "pricing_snapshot": {},
+                    "duration_ms": duration_ms,
+                    "thread_label": thread_label,
+                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                }
+            )
+            if not retryable or attempt == GEMINI_FILE_UPLOAD_MAX_RETRIES:
+                LOGGER.error(
+                    "Gemini upload exhausted retries for %s on thread=%s; skipping relevance analysis.",
+                    pdf_path,
+                    thread_label,
+                )
+                return None, None, call_logs
+            sleep_seconds = GEMINI_FILE_UPLOAD_RETRY_BACKOFF_SECONDS**attempt
+            LOGGER.info(
+                "Retrying Gemini file upload for %s in %ss",
+                pdf_path,
+                sleep_seconds,
+            )
+            time.sleep(sleep_seconds)
+            continue
         duration_ms = round((time.perf_counter() - started_at) * 1000, 1)
-        LOGGER.warning(
-            "Gemini relevance_file_upload failed on thread=%s in %.1f ms for %s: %s",
+        LOGGER.info(
+            "Gemini relevance_file_upload succeeded on thread=%s attempt=%s/%s in %.1f ms for %s",
             thread_label,
+            attempt,
+            GEMINI_FILE_UPLOAD_MAX_RETRIES,
             duration_ms,
             pdf_path,
-            exc,
         )
         call_logs.append(
             {
                 "call_type": "relevance_file_upload",
                 "model_name": "files-api",
-                "attempt_number": 1,
-                "status": "failed",
-                "error_text": str(exc),
+                "attempt_number": attempt,
+                "status": "success",
+                "error_text": None,
                 "prompt_json": {
                     "pdf_path": str(pdf_path),
                     "cached_file_name": cached_file_name,
                     "cached_file_uri": cached_file_uri,
                 },
-                "response_json": {},
+                "response_json": {
+                    "gemini_file_name": getattr(remote_file, "name", None),
+                    "gemini_file_uri": getattr(remote_file, "uri", None),
+                },
                 "prompt_tokens": 0,
                 "candidate_tokens": 0,
                 "total_tokens": 0,
@@ -600,46 +707,12 @@ def _reusable_uploaded_pdf(
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             }
         )
-        raise
-    duration_ms = round((time.perf_counter() - started_at) * 1000, 1)
-    LOGGER.info(
-        "Gemini relevance_file_upload succeeded on thread=%s in %.1f ms for %s",
-        thread_label,
-        duration_ms,
-        pdf_path,
-    )
-    call_logs.append(
-        {
-            "call_type": "relevance_file_upload",
-            "model_name": "files-api",
-            "attempt_number": 1,
-            "status": "success",
-            "error_text": None,
-            "prompt_json": {
-                "pdf_path": str(pdf_path),
-                "cached_file_name": cached_file_name,
-                "cached_file_uri": cached_file_uri,
-            },
-            "response_json": {
-                "gemini_file_name": getattr(remote_file, "name", None),
-                "gemini_file_uri": getattr(remote_file, "uri", None),
-            },
-            "prompt_tokens": 0,
-            "candidate_tokens": 0,
-            "total_tokens": 0,
-            "input_cost_usd": 0.0,
-            "output_cost_usd": 0.0,
-            "total_cost_usd": 0.0,
-            "pricing_snapshot": {},
-            "duration_ms": duration_ms,
-            "thread_label": thread_label,
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        }
-    )
-    return remote_file, {
-        "gemini_file_name": getattr(remote_file, "name", None),
-        "gemini_file_uri": getattr(remote_file, "uri", None),
-    }, call_logs
+        return remote_file, {
+            "gemini_file_name": getattr(remote_file, "name", None),
+            "gemini_file_uri": getattr(remote_file, "uri", None),
+        }, call_logs
+    LOGGER.error("Gemini upload failed unexpectedly for %s: %s", pdf_path, last_exc)
+    return None, None, call_logs
 
 
 def analyze_document_with_model(
@@ -767,9 +840,32 @@ def analyze_pdf_relevance_with_model(
         cached_file_name=cached_file_name,
         cached_file_uri=cached_file_uri,
     )
+    if remote_file is None or upload_cache is None:
+        return None, None, upload_call_logs, None
     file_uri = upload_cache.get("gemini_file_uri")
     if not file_uri:
-        raise RuntimeError(f"Gemini upload for {pdf_path} did not return a URI")
+        upload_call_logs.append(
+            {
+                "call_type": "relevance_file_upload",
+                "model_name": "files-api",
+                "attempt_number": 0,
+                "status": "failed",
+                "error_text": f"Gemini upload for {pdf_path} did not return a URI",
+                "prompt_json": {"pdf_path": str(pdf_path)},
+                "response_json": {},
+                "prompt_tokens": 0,
+                "candidate_tokens": 0,
+                "total_tokens": 0,
+                "input_cost_usd": 0.0,
+                "output_cost_usd": 0.0,
+                "total_cost_usd": 0.0,
+                "pricing_snapshot": {},
+                "duration_ms": None,
+                "thread_label": current_thread_label(),
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            }
+        )
+        return None, None, upload_call_logs, None
 
     prompt_payload = {
         "prompt": prompt,
@@ -859,11 +955,12 @@ def choose_final_metadata(
     if ai_result:
         title = title or ai_result.title
         authors = authors or list(ai_result.authors)
-        year = year or ai_result.year
+        if year is None:
+            year = ai_result.year
         document_type = document_type or ai_result.document_type
     title = title or pdf_metadata.title_pdf
     authors = authors or list(pdf_metadata.authors_pdf)
-    year = year or pdf_metadata.year_pdf
+    year = pdf_metadata.year_pdf or year
     document_type = document_type or pdf_metadata.document_type_pdf
 
     normalized_author = author_result or _fallback_author_token(

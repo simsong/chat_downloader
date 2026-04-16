@@ -137,6 +137,7 @@ def make_args(workspace: Path, **overrides: Any) -> argparse.Namespace:
         "force": False,
         "show_browser": False,
         "always_use_ai": False,
+        "no_gemini": False,
         "model": "test-model",
         "debug": False,
         "verbose": False,
@@ -159,7 +160,8 @@ def install_fake_gemini(
 
 def run_main(monkeypatch: pytest.MonkeyPatch, workspace: Path, *args: str) -> int:
     monkeypatch.chdir(workspace)
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    if "--no-gemini" not in args:
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     argv = ["main", *args]
     monkeypatch.setattr(sys, "argv", argv)
     return main_module.main()

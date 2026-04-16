@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -81,22 +82,26 @@ class StoredDocument:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chat-file", type=Path, default=DEFAULT_CHAT_FILE)
-    parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE_PATH)
-    parser.add_argument("--downloads-dir", type=Path, default=DEFAULT_DOWNLOADS_DIR)
-    parser.add_argument("--report-dir", type=Path, default=DEFAULT_REPORT_DIR)
-    parser.add_argument("--manual-dir", type=Path, default=DEFAULT_MANUAL_DIR)
-    parser.add_argument("--log-file", type=Path, default=DEFAULT_LOG_FILE)
-    parser.add_argument("--timeout", type=float, default=DEFAULT_HTTP_TIMEOUT_SECONDS)
-    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
-    parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--force", action="store_true")
-    parser.add_argument("--show-browser", action="store_true")
-    parser.add_argument("--always-use-ai", action="store_true")
-    parser.add_argument("--model", default=DEFAULT_GEMINI_MODEL)
-    parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--verbose", action="store_true")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--chat-file", type=Path, default=DEFAULT_CHAT_FILE, help="Path to the input chat export JSON file.")
+    parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE_PATH, help="Path to the SQLite database used for caching and reports.")
+    parser.add_argument("--downloads-dir", type=Path, default=DEFAULT_DOWNLOADS_DIR, help="Directory where SHA256-named downloaded PDFs are stored.")
+    parser.add_argument("--report-dir", type=Path, default=DEFAULT_REPORT_DIR, help="Directory where the HTML and XLSX reports are written.")
+    parser.add_argument("--manual-dir", type=Path, default=DEFAULT_MANUAL_DIR, help="Directory where the manual fetch queue HTML file is written.")
+    parser.add_argument("--log-file", type=Path, default=DEFAULT_LOG_FILE, help="Path to the run log file.")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_HTTP_TIMEOUT_SECONDS, help="HTTP timeout in seconds for network fetches.")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Number of worker threads for downloads and document processing.")
+    parser.add_argument("--limit", type=int, default=None, help="Maximum number of unresolved reference records to process this run.")
+    parser.add_argument("--force", action="store_true", help="Reprocess records and documents even if cached results already exist.")
+    parser.add_argument("--show-browser", action="store_true", help="Show the Playwright browser window instead of running it headless.")
+    parser.add_argument("--always-use-ai", action="store_true", help="Run Gemini metadata extraction even when PDF metadata already looks usable.")
+    parser.add_argument("--no-gemini", action="store_true", help="Disable all new Gemini requests and use only local PDF metadata and cached database state.")
+    parser.add_argument("--model", default=DEFAULT_GEMINI_MODEL, help="Gemini model name to use for metadata and relevance analysis.")
+    parser.add_argument("--debug", action="store_true", help="Write per-record debug JSON files for troubleshooting.")
+    parser.add_argument("--verbose", action="store_true", help="Enable more detailed logging output.")
     return parser.parse_args()
 
 
@@ -332,7 +337,9 @@ def analyze_stored_document(
     ai_result = None
     author_result = None
     relevance_result = None
-    if always_use_ai or pdf_metadata.metadata_quality != "useful":
+    if args.no_gemini:
+        LOGGER.info("Skipping Gemini analysis for %s because --no-gemini is enabled", sha256)
+    elif always_use_ai or pdf_metadata.metadata_quality != "useful":
         ai_result, ai_usage, ai_call_logs = analyze_document_with_model(
             pdf_metadata=pdf_metadata,
             search_context=search_context,
@@ -390,40 +397,42 @@ def analyze_stored_document(
             if author_cost_payload is not None:
                 db.insert_ai_usage(sha256, author_cost_payload, now_iso)
 
-    relevance_result, relevance_usage, relevance_call_logs, gemini_file_cache = analyze_pdf_relevance_with_model(
-        pdf_path=pdf_path,
-        pdf_metadata=pdf_metadata,
-        search_context=search_context,
-        cached_file_name=document["gemini_file_name"],
-        cached_file_uri=document["gemini_file_uri"],
-        model=model,
-    )
-    for call_log in relevance_call_logs:
-        db.insert_gemini_call_log(
-            {
-                **call_log,
-                "sha256": sha256,
-                "record_hash": primary_record_hash,
-                "created_at": now_iso,
-            }
+    gemini_file_cache = None
+    if not args.no_gemini:
+        relevance_result, relevance_usage, relevance_call_logs, gemini_file_cache = analyze_pdf_relevance_with_model(
+            pdf_path=pdf_path,
+            pdf_metadata=pdf_metadata,
+            search_context=search_context,
+            cached_file_name=document["gemini_file_name"],
+            cached_file_uri=document["gemini_file_uri"],
+            model=model,
         )
-    if gemini_file_cache is not None:
-        db.set_document_gemini_file(
-            sha256,
-            gemini_file_name=gemini_file_cache.get("gemini_file_name"),
-            gemini_file_uri=gemini_file_cache.get("gemini_file_uri"),
-            validated_at=now_iso,
-        )
-    if relevance_result is not None:
-        db.upsert_document_relevance(
-            sha256,
-            model_name=model,
-            relevance=relevance_result.model_dump(),
-            now_iso=now_iso,
-        )
-        relevance_cost_payload = usage_to_cost_payload(model, relevance_usage)
-        if relevance_cost_payload is not None:
-            db.insert_ai_usage(sha256, relevance_cost_payload, now_iso)
+        for call_log in relevance_call_logs:
+            db.insert_gemini_call_log(
+                {
+                    **call_log,
+                    "sha256": sha256,
+                    "record_hash": primary_record_hash,
+                    "created_at": now_iso,
+                }
+            )
+        if gemini_file_cache is not None:
+            db.set_document_gemini_file(
+                sha256,
+                gemini_file_name=gemini_file_cache.get("gemini_file_name"),
+                gemini_file_uri=gemini_file_cache.get("gemini_file_uri"),
+                validated_at=now_iso,
+            )
+        if relevance_result is not None:
+            db.upsert_document_relevance(
+                sha256,
+                model_name=model,
+                relevance=relevance_result.model_dump(),
+                now_iso=now_iso,
+            )
+            relevance_cost_payload = usage_to_cost_payload(model, relevance_usage)
+            if relevance_cost_payload is not None:
+                db.insert_ai_usage(sha256, relevance_cost_payload, now_iso)
 
     final_metadata = choose_final_metadata(
         pdf_metadata=pdf_metadata,
@@ -1295,6 +1304,8 @@ def process_reference_record(db_path: Path, record_hash: str, args: argparse.Nam
 def process_document_sha256(db_path: Path, sha256: str, args: argparse.Namespace) -> None:
     db = Database(db_path)
     try:
+        if db.document_has_processing(sha256) and not args.force:
+            return
         LOGGER.info("Analyzing document %s on thread=%s", sha256, current_thread_label())
         analyze_stored_document(
             db,
@@ -1346,6 +1357,7 @@ def scan_downloads_dir(db: Database, args: argparse.Namespace) -> None:
     args.downloads_dir.mkdir(parents=True, exist_ok=True)
     pending_analysis: list[str] = []
     seen_sha256: set[str] = set()
+    skipped_cached = 0
     for pdf_path in sorted(args.downloads_dir.glob("*.pdf")):
         if HASH_PDF_RE.match(pdf_path.name):
             document = ingest_existing_pdf_file(
@@ -1356,7 +1368,10 @@ def scan_downloads_dir(db: Database, args: argparse.Namespace) -> None:
             )
             if document.sha256 not in seen_sha256:
                 seen_sha256.add(document.sha256)
-                pending_analysis.append(document.sha256)
+                if not args.force and db.document_has_processing(document.sha256):
+                    skipped_cached += 1
+                else:
+                    pending_analysis.append(document.sha256)
             continue
 
         document = ingest_existing_pdf_file(
@@ -1379,7 +1394,10 @@ def scan_downloads_dir(db: Database, args: argparse.Namespace) -> None:
             )
         if document.sha256 not in seen_sha256:
             seen_sha256.add(document.sha256)
-            pending_analysis.append(document.sha256)
+            if not args.force and db.document_has_processing(document.sha256):
+                skipped_cached += 1
+            else:
+                pending_analysis.append(document.sha256)
         write_debug_json(
             args,
             "manual_imports",
@@ -1387,18 +1405,26 @@ def scan_downloads_dir(db: Database, args: argparse.Namespace) -> None:
             {"original_filename": pdf_path.name, "matched_record_hashes": matched_record_hashes},
         )
 
+    if skipped_cached:
+        LOGGER.info("Skipped %s downloaded PDFs already fully processed in the database", skipped_cached)
     if pending_analysis:
         LOGGER.info("Analyzing %s downloaded PDFs with %s worker(s)", len(pending_analysis), args.workers)
-        with concurrent.futures.ThreadPoolExecutor(
+        executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=args.workers,
             thread_name_prefix=WORKER_THREAD_NAME_PREFIX,
-        ) as executor:
+        )
+        interrupted = False
+        try:
             futures = [
                 executor.submit(process_document_sha256, args.database, sha256, args)
                 for sha256 in pending_analysis
             ]
-            for future in concurrent.futures.as_completed(futures):
-                future.result()
+            wait_for_futures(executor, futures, label="analyzing downloaded PDFs")
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
+        finally:
+            executor.shutdown(wait=not interrupted, cancel_futures=interrupted)
 
 
 def reconcile_missing_downloads(db: Database) -> int:
@@ -1423,39 +1449,101 @@ def ingest_chat_export(db: Database, chat_file: Path) -> int:
     return len(records)
 
 
-def main() -> int:
-    args = parse_args()
-    configure_logging(args.log_file, verbose=args.verbose)
-    require_gemini_api_key()
-
-    db = Database(args.database)
-    db.init_schema()
-
-    extracted_count = ingest_chat_export(db, args.chat_file)
-    LOGGER.info("Loaded %s reference records from %s", extracted_count, args.chat_file)
-
-    removed_documents = reconcile_missing_downloads(db)
-    if removed_documents:
-        LOGGER.info("Removed %s stale document record(s) whose PDF files were missing on disk", removed_documents)
-
-    scan_downloads_dir(db, args)
-
-    unresolved_rows = db.get_unresolved_reference_records(limit=args.limit)
-    LOGGER.info("Found %s unresolved reference records", len(unresolved_rows))
-    if unresolved_rows:
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=args.workers,
-            thread_name_prefix=WORKER_THREAD_NAME_PREFIX,
-        ) as executor:
-            futures = [executor.submit(process_reference_record, args.database, row["record_hash"], args) for row in unresolved_rows]
-            for future in concurrent.futures.as_completed(futures):
-                future.result()
-
+def write_reports(db: Database, args: argparse.Namespace) -> None:
     generate_manual_fetch_html(db, args.manual_dir / "README_manual_fetches.html")
     generate_report(db, args.report_dir)
     LOGGER.info("Regenerated manual fetch queue and reports.")
-    db.close()
-    return 0
+
+
+def wait_for_futures(
+    executor: concurrent.futures.ThreadPoolExecutor,
+    futures: list[concurrent.futures.Future[None]],
+    *,
+    label: str,
+) -> None:
+    try:
+        for future in concurrent.futures.as_completed(futures):
+            future.result()
+    except KeyboardInterrupt:
+        LOGGER.warning("Keyboard interrupt while %s; cancelling pending work.", label)
+        for future in futures:
+            future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+
+
+def hard_exit_after_interrupt(db: Database, args: argparse.Namespace, *, exit_code: int) -> None:
+    manual_report = args.manual_dir / "README_manual_fetches.html"
+    html_report = args.report_dir / "report.html"
+    xlsx_report = args.report_dir / "report.xlsx"
+    try:
+        write_reports(db, args)
+    finally:
+        db.close()
+    message = (
+        "Keyboard interrupt: generated output files: "
+        f"{manual_report}, {html_report}, {xlsx_report}"
+    )
+    LOGGER.warning(message)
+    print(message, flush=True)
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        logging.shutdown()
+    os._exit(exit_code)
+
+
+def main() -> int:
+    args = parse_args()
+    configure_logging(args.log_file, verbose=args.verbose)
+    if args.no_gemini:
+        LOGGER.info("Running with --no-gemini: no new Gemini requests will be made; only local/PDF/SQLite data will be used.")
+        if args.always_use_ai:
+            LOGGER.warning("--always-use-ai was provided with --no-gemini; Gemini calls are disabled, so only cached or PDF metadata will be used.")
+    else:
+        require_gemini_api_key()
+
+    db = Database(args.database)
+    db.init_schema()
+    interrupted = False
+    exit_code = 0
+    try:
+        extracted_count = ingest_chat_export(db, args.chat_file)
+        LOGGER.info("Loaded %s reference records from %s", extracted_count, args.chat_file)
+
+        removed_documents = reconcile_missing_downloads(db)
+        if removed_documents:
+            LOGGER.info("Removed %s stale document record(s) whose PDF files were missing on disk", removed_documents)
+
+        scan_downloads_dir(db, args)
+
+        unresolved_rows = db.get_unresolved_reference_records(limit=args.limit)
+        LOGGER.info("Found %s unresolved reference records", len(unresolved_rows))
+        if unresolved_rows:
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=args.workers,
+                thread_name_prefix=WORKER_THREAD_NAME_PREFIX,
+            )
+            try:
+                futures = [executor.submit(process_reference_record, args.database, row["record_hash"], args) for row in unresolved_rows]
+                wait_for_futures(executor, futures, label="processing unresolved references")
+            except KeyboardInterrupt:
+                interrupted = True
+                raise
+            finally:
+                executor.shutdown(wait=not interrupted, cancel_futures=interrupted)
+    except KeyboardInterrupt:
+        interrupted = True
+        LOGGER.warning("Keyboard interrupt received; writing reports from current database state and exiting immediately.")
+        hard_exit_after_interrupt(db, args, exit_code=130)
+    finally:
+        if not interrupted:
+            try:
+                write_reports(db, args)
+            finally:
+                db.close()
+    return exit_code
 
 
 if __name__ == "__main__":
