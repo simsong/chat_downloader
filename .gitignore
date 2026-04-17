@@ -14,3 +14,4 @@ report/
 
 .envrc
 .DS_Store
+*.zip

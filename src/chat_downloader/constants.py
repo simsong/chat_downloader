@@ -11,7 +11,7 @@ DEFAULT_LOG_FILE = Path("logs/main.log")
 DEFAULT_DEBUG_DIR = Path("debug")
 DEFAULT_EXTRACTED_JSONL_PATH = Path("output/articles.jsonl")
 DEFAULT_EXTRACT_LOG_FILE = Path("logs/extract.log")
-REPORT_TEMPLATE_NAME = "report.html.j2"
+REPORT_TEMPLATE_NAME = "report.html.jinja"
 REPORT_RELEVANT_THINGS_COLSPAN = 4
 
 DEFAULT_HTTP_TIMEOUT_SECONDS = 45.0

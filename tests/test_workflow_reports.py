@@ -136,7 +136,7 @@ def test_report_embeds_type_in_title_and_sorts_relevant_things(monkeypatch, work
     assert 'colspan="4"' in report_html
     assert "#page=1" in report_html
     assert "#page=3" in report_html
-    assert "Relevant things" in report_html
+    assert "Relevant things" not in report_html
     assert report_html.index("First page item") < report_html.index("Third page item")
     assert report_html.index("Third page item") < report_html.index("No page item")
 

@@ -12,10 +12,12 @@
     th.sort-desc::after { content: ' ▼'; }
     #table-filter { width: 24rem; max-width: 100%; padding: 0.4rem; margin: 0.75rem 0 1rem; }
     .document-group + .document-group .summary-row td { border-top-width: 2px; }
-    .detail-spacer { background: #fafafa; width: 1%; }
-    .detail-cell { background: #fafafa; }
+    .document-group:nth-of-type(odd) td { background: #ffffff; }
+    .document-group:nth-of-type(even) td { background: #f8f8f8; }
+    .summary-row td { border-bottom: 0; padding-bottom: 0.2rem; }
+    .detail-row td { border-top: 0; padding-top: 0.05rem; }
+    .detail-spacer { width: 1%; }
     .relevant-things { display: flex; flex-direction: column; gap: 3px; }
-    .relevant-things-label { font-weight: 600; margin-bottom: 0.25rem; }
     .relevant-thing-page { font-weight: 600; }
   </style>
 </head>
@@ -64,7 +66,6 @@
         <td class="detail-cell" colspan="{{ relevant_things_colspan }}">
           {% if row.relevant_things %}
           <div class="relevant-things">
-            <div class="relevant-things-label">Relevant things</div>
             {% for item in row.relevant_things %}
             <div>
               {% if item.page_href %}

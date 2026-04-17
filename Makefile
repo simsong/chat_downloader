@@ -11,9 +11,10 @@ check-all:
 	uv run pytest
 
 pub:
-	zip -r pqr.zip report/
-	scp pqr.zip simson.net:simson.net/pqr.zip
-	scp -r report/ simson.net:simson.net/pqr/
+	zip -f -r pqr.zip report/ || echo no changes
+	ssh simson.net mkdir simson.net/pqr
+	scp pqr.zip simson.net:simson.net/pqr/pqr.zip
+	scp -r report simson.net:simson.net/pqr/
 
 clean:
 	@set -e; \

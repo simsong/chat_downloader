@@ -92,7 +92,7 @@ def _copy_for_report(source: Path, target: Path) -> None:
 
 def _report_template_environment() -> Environment:
     return Environment(
-        loader=FileSystemLoader(Path(__file__).parent / "template"),
+        loader=FileSystemLoader(Path(__file__).parent / "templates"),
         autoescape=select_autoescape(["html", "xml"]),
         trim_blocks=True,
         lstrip_blocks=True,
